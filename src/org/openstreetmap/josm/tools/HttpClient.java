@@ -71,6 +71,8 @@ public abstract class HttpClient {
     private Response response;
     private boolean finishOnCloseOutput = true;
     private boolean debug;
+    /** set by the thread that cancels the request, read by the one that waits for the response */
+    private volatile boolean canceled;
 
     // Pattern to detect Tomcat error message. Be careful with change of format:
     // CHECKSTYLE.OFF: LineLength
@@ -181,9 +183,11 @@ public abstract class HttpClient {
                 }
             } catch (IOException | RuntimeException e) {
                 logRequest("{0} {1} -> !!! ({2})", requestMethod, TextUtils.stripUrl(url.toString()), stopwatch);
-                Logging.warn(e);
-                //noinspection ThrowableResultOfMethodCallIgnored
-                NetworkManager.addNetworkError(url, Utils.getRootCause(e));
+                if (!canceled) {
+                    Logging.warn(e);
+                    //noinspection ThrowableResultOfMethodCallIgnored
+                    NetworkManager.addNetworkError(url, Utils.getRootCause(e));
+                }
                 throw e;
             }
             if (isRedirect(cr.getResponseCode())) {
@@ -883,6 +887,14 @@ public abstract class HttpClient {
             default:
                 return false;
         }
+    }
+
+    /**
+     * Marks this request as canceled, so that the connection being cut is not reported as a network problem.
+     * To be called by {@link #disconnect()} before it cuts the connection.
+     */
+    protected final void markCanceled() {
+        canceled = true;
     }
 
     /**

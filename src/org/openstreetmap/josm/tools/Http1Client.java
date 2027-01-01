@@ -208,6 +208,7 @@ public final class Http1Client extends HttpClient {
      */
     @Override
     public void disconnect() {
+        markCanceled();
         Http1Client.disconnect(connection);
     }
 
