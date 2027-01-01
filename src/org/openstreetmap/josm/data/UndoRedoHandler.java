@@ -3,9 +3,11 @@ package org.openstreetmap.josm.data;
 
 import java.util.Collections;
 import java.util.EventObject;
+import java.util.Iterator;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Predicate;
 
 import org.openstreetmap.josm.command.Command;
 import org.openstreetmap.josm.data.osm.DataSet;
@@ -300,13 +302,14 @@ public final class UndoRedoHandler {
             c.executeCommand();
         }
         commands.add(c);
-        // Limit the number of commands in the undo list.
+        final Predicate<Command> sameDataSet = affects(c.getAffectedDataSet());
+        // Limit the number of commands in the undo list for each dataset.
         // Currently you have to undo the commands one by one. If
         // this changes, a higher default value may be reasonable.
-        if (commands.size() > Config.getPref().getInt("undo.max", 1000)) {
-            commands.removeFirst();
+        if (commands.stream().filter(sameDataSet).count() > Config.getPref().getInt("undo.max", 1000)) {
+            commands.remove(indexOfFirst(commands, sameDataSet));
         }
-        redoCommands.clear();
+        redoCommands.removeIf(sameDataSet);
     }
 
     /**
@@ -366,29 +369,44 @@ public final class UndoRedoHandler {
      * Undoes multiple commands.
      * @param num The number of commands to undo
      */
-    public synchronized void undo(int num) {
-        if (commands.isEmpty())
+    public void undo(int num) {
+        undo(OsmDataManager.getInstance().getEditDataSet(), num, c -> true);
+    }
+
+    /**
+     * Undoes the last commands that affect the given dataset. Commands on other datasets stay as they are, also newer ones.
+     * @param dataSet The dataset to undo commands in. Must not be {@code null}.
+     * @param num The number of commands to undo
+     * @since xxx
+     */
+    public void undo(DataSet dataSet, int num) {
+        CheckParameterUtil.ensureParameterNotNull(dataSet, "dataSet");
+        undo(dataSet, num, affects(dataSet));
+    }
+
+    private synchronized void undo(DataSet ds, int num, Predicate<Command> filter) {
+        if (indexOfLast(commands, filter) < 0)
             return;
         GuiHelper.runInEDTAndWait(() -> {
-            DataSet ds = OsmDataManager.getInstance().getEditDataSet();
             if (ds != null) {
                 ds.beginUpdate();
             }
             try {
                 for (int i = 1; i <= num; ++i) {
-                    final Command c = commands.removeLast();
+                    final int index = indexOfLast(commands, filter);
+                    if (index < 0) {
+                        break;
+                    }
+                    final Command c = commands.remove(index);
                     try {
                         c.undoCommand();
                     } catch (Exception e) {
                         // fix #20098: restore command stack as we will not fire an event
-                        commands.add(c);
+                        commands.add(index, c);
                         throw e;
                     }
                     redoCommands.addFirst(c);
                     fireEvent(new CommandUndoneEvent(this, c));
-                    if (commands.isEmpty()) {
-                        break;
-                    }
                 }
             } finally {
                 if (ds != null) {
@@ -410,19 +428,58 @@ public final class UndoRedoHandler {
      * Redoes multiple commands.
      * @param num The number of commands to redo
      */
-    public synchronized void redo(int num) {
-        if (redoCommands.isEmpty())
+    public void redo(int num) {
+        redo(num, c -> true);
+    }
+
+    /**
+     * Redoes the last undone commands that affect the given dataset. Commands on other datasets stay as they are.
+     * @param dataSet The dataset to redo commands in. Must not be {@code null}.
+     * @param num The number of commands to redo
+     * @since xxx
+     */
+    public void redo(DataSet dataSet, int num) {
+        CheckParameterUtil.ensureParameterNotNull(dataSet, "dataSet");
+        redo(num, affects(dataSet));
+    }
+
+    private synchronized void redo(int num, Predicate<Command> filter) {
+        if (indexOfFirst(redoCommands, filter) < 0)
             return;
         for (int i = 0; i < num; ++i) {
-            final Command c = redoCommands.removeFirst();
+            final int index = indexOfFirst(redoCommands, filter);
+            if (index < 0) {
+                break;
+            }
+            final Command c = redoCommands.remove(index);
             c.executeCommand();
             commands.add(c);
             fireEvent(new CommandRedoneEvent(this, c));
-            if (redoCommands.isEmpty()) {
-                break;
-            }
         }
         fireCommandsChanged();
+    }
+
+    private static Predicate<Command> affects(DataSet dataSet) {
+        return c -> c.getAffectedDataSet() == dataSet;
+    }
+
+    private static int indexOfFirst(List<Command> list, Predicate<Command> filter) {
+        int index = 0;
+        for (Command c : list) {
+            if (filter.test(c))
+                return index;
+            index++;
+        }
+        return -1;
+    }
+
+    private static int indexOfLast(LinkedList<Command> list, Predicate<Command> filter) {
+        int index = list.size() - 1;
+        for (Iterator<Command> it = list.descendingIterator(); it.hasNext(); index--) {
+            if (filter.test(it.next()))
+                return index;
+        }
+        return -1;
     }
 
     /**
@@ -457,8 +514,8 @@ public final class UndoRedoHandler {
         if (dataSet == null)
             return;
         boolean changed = false;
-        changed |= commands.removeIf(c -> c.getAffectedDataSet() == dataSet);
-        changed |= redoCommands.removeIf(c -> c.getAffectedDataSet() == dataSet);
+        changed |= commands.removeIf(affects(dataSet));
+        changed |= redoCommands.removeIf(affects(dataSet));
         if (changed) {
             fireEvent(new CommandQueueCleanedEvent(this, dataSet));
             fireCommandsChanged();
